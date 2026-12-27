@@ -129,7 +129,15 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:
-      - name: Require every job to have passed or been skipped
+      # Require success rather than looking for failures: a job that never gets a
+      # runner can report a result that is neither "failure" nor "cancelled".
+      - name: Require every job to have passed
         env:
-          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
-        run: test "$FAILED" = false
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          echo "$NEEDS"
+          jq -e '
+            .checks.result == "success"
+            and .test.result == "success"
+            and (.macos.result == "success" or .macos.result == "skipped")
+          ' <<<"$NEEDS"
