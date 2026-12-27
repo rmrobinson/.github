@@ -1,0 +1,89 @@
+# Shared release for Go SDK repos: validate the version, rerun CI, then tag and
+# create a GitHub release. See README.md for how to call it.
+name: Go SDK release
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        description: Version to release, such as v0.1.0.
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      GOWORK: "off"
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Require the default branch
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          if [ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]; then
+            echo "::error::Releases must be run from $DEFAULT_BRANCH"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Check version format and that it is unused
+        run: |
+          if ! [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Version must look like v1.2.3 or v1.2.3-rc.1"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then
+            echo "::error::Tag $VERSION already exists"
+            exit 1
+          fi
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+
+      - name: Check the version against API changes
+        # Explicit bash turns on pipefail, so tee cannot hide a gorelease failure.
+        shell: bash
+        run: |
+          base="$(git tag --list 'v*' --merged HEAD --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
+          go run golang.org/x/exp/cmd/gorelease@v0.0.0-20261221221335-b60be12c2001 \
+            -base="${base:-none}" -version="$VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  # A relative path resolves to this repo at the same ref as this file.
+  ci:
+    name: CI
+    needs: validate
+    uses: ./.github/workflows/go-sdk-ci.yml
+
+  release:
+    name: Tag and release
+    needs: ci
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ inputs.version }}
+    steps:
+      - name: Create the tag and GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          flags=()
+          if [[ "$VERSION" == *-* ]]; then flags+=(--prerelease); fi
+          gh release create "$VERSION" --target "$GITHUB_SHA" --title "$VERSION" --generate-notes "${flags[@]}"
+
+      # The proxy would pick the tag up on first use anyway, so never fail on this.
+      - name: Ask the Go module proxy to index the version
+        continue-on-error: true
+        run: curl -fsS --retry 5 --retry-all-errors "https://proxy.golang.org/github.com/${GITHUB_REPOSITORY}/@v/${VERSION}.info"

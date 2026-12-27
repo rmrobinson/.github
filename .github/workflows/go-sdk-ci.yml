@@ -1,0 +1,135 @@
+# Shared CI for Go SDK repos. See README.md for how to call it.
+name: Go SDK CI
+
+on:
+  workflow_call:
+    inputs:
+      macos:
+        description: Also build and test on macOS.
+        type: boolean
+        default: false
+      check-generate:
+        description: Check that `go generate ./...` leaves the tree unchanged.
+        type: boolean
+        default: false
+      test-count:
+        description: How many times to run each test, to catch nondeterminism.
+        type: number
+        default: 1
+
+permissions:
+  contents: read
+
+env:
+  # A developer's go.work (if any) must never influence CI.
+  GOWORK: "off"
+
+jobs:
+  checks:
+    name: Checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+          check-latest: true
+
+      - name: gofmt
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "These files need gofmt:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go mod tidy
+        run: go mod tidy -diff
+
+      - name: go vet
+        run: go vet ./...
+
+      - name: golangci-lint
+        uses: golangci/golangci-lint-action@7ea8a6a1a5d2fe712d3dd4b2c555144a110eb5b6 # v10.0.0
+        with:
+          version: v2.16.0
+
+      - name: govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+      - name: go generate
+        if: inputs.check-generate
+        run: |
+          go generate ./...
+          if [ -n "$(git status --porcelain)" ]; then
+            git status --short
+            git diff --stat
+            echo "::error::Generated code is out of date; run 'go generate ./...' and commit"
+            exit 1
+          fi
+
+  test:
+    name: Test (${{ matrix.go }} Go)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        go: [minimum, stable]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.go == 'minimum'
+        with:
+          go-version-file: go.mod
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        if: matrix.go == 'stable'
+        with:
+          go-version: stable
+          check-latest: true
+
+      - name: Test
+        env:
+          TEST_COUNT: ${{ inputs.test-count }}
+        run: go test -race -count="$TEST_COUNT" ./...
+
+      - name: Build for linux/amd64 and linux/arm64
+        env:
+          CGO_ENABLED: "0"
+          GOOS: linux
+        run: |
+          GOARCH=amd64 go build ./...
+          GOARCH=arm64 go build ./...
+
+  macos:
+    name: macOS
+    if: inputs.macos
+    runs-on: macos-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: stable
+
+      - run: go build ./...
+      - run: go test ./...
+
+  # One stable check name for branch protection, whatever jobs run above.
+  result:
+    name: Result
+    if: always()
+    needs: [checks, test, macos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every job to have passed or been skipped
+        env:
+          FAILED: ${{ contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled') }}
+        run: test "$FAILED" = false
