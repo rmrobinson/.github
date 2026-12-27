@@ -53,6 +53,10 @@ jobs:
       - name: Check the version against API changes
         # Explicit bash turns on pipefail, so tee cannot hide a gorelease failure.
         shell: bash
+        env:
+          # gorelease looks the new version up before it is tagged. Through the
+          # public proxy, that caches a "not found" which outlives the release.
+          GONOPROXY: github.com/${{ github.repository }}
         run: |
           base="$(git tag --list 'v*' --merged HEAD --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -n 1 || true)"
           go run golang.org/x/exp/cmd/gorelease@v0.0.0-20261221221335-b60be12c2001 \
